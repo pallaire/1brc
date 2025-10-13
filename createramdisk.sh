@@ -7,8 +7,8 @@ if [ ! -f $source ]; then
 fi
 
 if ! mountpoint -q /mnt/ramdrive/; then
-	#mount -t tmpfs -o size=15G tmpfs /mnt/ramdrive
-	mount -t ramfs -o nosuid,nodev,noexec,mode=1777 ramfs /mnt/ramdrive
+	mount -t tmpfs -o size=15G tmpfs /mnt/ramdrive
+	#mount -t ramfs -o nosuid,nodev,noexec,mode=1777 ramfs /mnt/ramdrive
 
 	if ! mountpoint -q /mnt/ramdrive/; then
 		echo "Drive is NOT mounted."

@@ -20,10 +20,7 @@
 using namespace std;
 
 #define THREADCOUNT 16
-//#define PAGESIZE 67108864 // 64MB
-#define PAGESIZE 33554432 // 32MB
-//#define PAGESIZE 16777216 // 16MB
-//#define PAGESIZE  8388608 //  8MB
+#define PAGESIZE 8*1024*1024
 
 
 const int kBRCMapHashSize = 1024;	
@@ -209,68 +206,69 @@ private:
 //=================================================================================================
 //=================================================================================================
 
-void prefetch_mmap(char* data, size_t size) {
-    long page_size = sysconf(_SC_PAGESIZE);
-	cout << page_size << std::endl;
-    for (size_t i = 0; i < size; i += page_size) {
-        volatile char c = data[i]; // The 'volatile' keyword prevents the compiler from optimizing away the read
-    }
-}
+// void prefetch_mmap(char* data, size_t size) {
+//     long page_size = sysconf(_SC_PAGESIZE);
+// 	cout << page_size << std::endl;
+//     for (size_t i = 0; i < size; i += page_size) {
+//         volatile char c = data[i]; // The 'volatile' keyword prevents the compiler from optimizing away the read
+//     }
+// }
 
 //=================================================================================================
 //=================================================================================================
 
 
-void threadWorker(int id, char* data, size_t filesize, BRCMap* map) {
+void threadWorker(int id, int fd, size_t filesize, BRCMap* map) {
 	BRCMapNode* node;
 
-	char* eof = data;
-	eof += filesize - 1;
-	int chunk = 0;
+	// We divide the file size by thread count
+	unsigned long long sizeByThread = filesize / THREADCOUNT;
+	unsigned long long threadStartIdx = id*sizeByThread;
+
+	//Last thread could be larger, to get the fractions
+	if(id == THREADCOUNT-1) {
+		sizeByThread = filesize - ((filesize / THREADCOUNT) * (THREADCOUNT-1));
+	}
+	unsigned long long threadEndIdx = threadStartIdx + sizeByThread - 1;
+	unsigned long long fileIdx = threadStartIdx;
+
+	bool working = true;
+
 
 	// working variables
 	char c;
-	bool started = false;
-	bool inCity = true;
+	bool started = id==0 ? true : false;
 
+	bool inCity = true;
 	char city[256];
 	int cityIdx = 0;
 	unsigned int prehash = 2166136261u;
 	unsigned long sechash = 14695981039346656037ul;
 
-	
-
 	bool isNegatif = false;
 	long long temperature = 0;
 
+	char* data;
+	size_t dataRead = 0;
+	int dataReadChunk = -1;
+	unsigned long idx = 0;
+	posix_memalign((void**)&data, 4096, PAGESIZE);
 
-	while(true) {
-		unsigned long long startIdx = (chunk*(THREADCOUNT*PAGESIZE)) + (id*PAGESIZE);
-		unsigned long long endIdx = startIdx + PAGESIZE;
-		chunk++;
 
+	while(working) {
+		// Do we need more data? 
+		// if(idx>=dataRead || dataRead==0) {
+			dataReadChunk++;
+			fileIdx = threadStartIdx + (dataReadChunk*PAGESIZE);
 
-		if(startIdx >= filesize) {
-			break;
-		}
+			dataRead = pread(fd, data, PAGESIZE, fileIdx);
+			idx = 0;
+		// }
 
-		if(startIdx == 0 || data[startIdx-1] == '\n') {
-			started = true;
-		}
-
-		if(endIdx >= filesize) {
-			endIdx = filesize - 1;
-		}
-
-		char* p = data;
-		char* e = data;
-		p += startIdx;
-		e += endIdx;
-
-		// On a new block/thread, start a the next new line
+		// On a new thread, start a the next new line
 		if(!started) {
 			while(true) {
-				c = *p++;
+				c = data[idx++];
 
 				if(c == '\n') {
 					started = true;
@@ -280,7 +278,13 @@ void threadWorker(int id, char* data, size_t filesize, BRCMap* map) {
 		}
 
 		while(true) {
-			c = *p++;
+			if(idx >= dataRead) {
+				// we need to read more from the file.
+				break;
+			}
+
+			c = data[idx++];
+			fileIdx++;
 
 			if(inCity) {
 				if(c == ';') {
@@ -299,18 +303,25 @@ void threadWorker(int id, char* data, size_t filesize, BRCMap* map) {
 				if(c == '-') {
 					isNegatif = true;
 				} else if (c == '.') {
-					c = *p++; // get the fraction right now
+					// do nothing
+				} else if (c>='0' && c<='9') {
+					temperature *= 10;
+					temperature += c - '0';
+				} 
+
+				// if(fileIdx==1379515082) {
+				// 	cout << "break";
+				// }
+				
+				// finish the city/values if ready
+				// new line or last char in the file
+				if(c == '\n' || (fileIdx==filesize-1)) {
 
 					if(isNegatif) {
-						temperature *= -10;
-					} else {
-						temperature *= 10;
-					}
-
-					temperature += (c - '0');
+						temperature *= -1;
+					} 
 
 					// add city and number into dict
-					// std::cout << city << "   " << temperature << std::endl;
 					prehash %= kBRCMapHashSize;
 					node = map->get_or_create(city, &prehash, &sechash);
 
@@ -325,16 +336,13 @@ void threadWorker(int id, char* data, size_t filesize, BRCMap* map) {
 						node->max = temperature;
 					}
 
-					if(p >= eof) {
-						cout << "end of file" << std::endl;
-						cout << city << "   " << temperature << std::endl;
-						break;
-					} else if (p >= e) {
+					//cout << city << "  " << temperature << "    fileidx: " << fileIdx << std::endl;
+
+					if(fileIdx >= threadEndIdx) {
+						// this thread is done
+						working = false;
 						break;
 					}
-
-					p++; // skip the \n
-
 
 					temperature = 0;
 					isNegatif = false;
@@ -342,13 +350,12 @@ void threadWorker(int id, char* data, size_t filesize, BRCMap* map) {
 					inCity = true;
 					prehash = 2166136261u;
 					sechash = 14695981039346656037ul;
-				} else {
-					temperature *= 10;
-					temperature += c - '0';
 				}
 			}
 		}
 	}
+
+	free(data);
 }
 
 
@@ -369,40 +376,42 @@ int main(int /*argc*/, char** /*argv[]*/) {
 	fstat(fd, &st);
 	size_t size = st.st_size;
 
-	char* data = (char*)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-	if(data == MAP_FAILED){
-		cout << "Mapping failed" << std::endl;
-	}
-	madvise(data, size, MADV_WILLNEED);
+	posix_fadvise(fd, 0, size, POSIX_FADV_WILLNEED);
 
-	// Start prereader thread
-	thread prefetch_thread(prefetch_mmap, data, size);
+	// char* data = (char*)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	// if(data == MAP_FAILED){
+	// 	cout << "Mapping failed" << std::endl;
+	// }
+	// madvise(data, size, MADV_WILLNEED);
 
-	// Get the native handle (pthread_t on POSIX systems)
-	pthread_t native_handle = prefetch_thread.native_handle();
+	// // Start prereader thread
+	// thread prefetch_thread(prefetch_mmap, data, size);
 
-	// Example: Set to SCHED_RR policy with priority 10
-	struct sched_param param;
-	param.sched_priority = 10;
-	if (pthread_setschedparam(native_handle, SCHED_RR, &param) != 0) {
-		std::cerr << "Failed to set thread priority." << std::endl;
-	}	
+	// // Get the native handle (pthread_t on POSIX systems)
+	// pthread_t native_handle = prefetch_thread.native_handle();
+
+	// // Example: Set to SCHED_RR policy with priority 10
+	// struct sched_param param;
+	// param.sched_priority = 10;
+	// if (pthread_setschedparam(native_handle, SCHED_RR, &param) != 0) {
+	// 	std::cerr << "Failed to set thread priority." << std::endl;
+	// }	
 
 
 	// Start worker threads
 	BRCMap maps[THREADCOUNT];
 	vector<thread> threads;
 	for(int i = 0; i < THREADCOUNT; i++) {
-		threads.emplace_back(threadWorker, i, data, size, &maps[i]);
+		threads.emplace_back(threadWorker, i, fd, size, &maps[i]);
 	}
 
 	for(thread& t : threads) {
 		t.join();
 	}
 
-	prefetch_thread.join();
+	// prefetch_thread.join();
 
-	munmap(data, size);
+	// munmap(data, size);
 	close(fd);
 
 
@@ -419,23 +428,18 @@ int main(int /*argc*/, char** /*argv[]*/) {
 	cout << "File size: " << size << std::endl;
 
 
-	vector<string>* keys = maps[0].getkeys();
-	BRCMapNode* node;
+	// vector<string>* keys = maps[0].getkeys();
+	// BRCMapNode* node;
 
+    // // Set the precision to 1 for a single decimal place
+	// cout << std::fixed;
+    // cout << std::setprecision(1);
 
-    // Set the precision to 1 for a single decimal place
-	cout << std::fixed;
-    cout << std::setprecision(1);
-
-
-	cout << "{";
-
-	for (string city : *keys) {
-		node = maps[0].get(city.c_str());
-		cout << city << "=" << node->min/10.0f << "," << (node->total/10.0f)/node->count << "," << node->max/10.0f << ", ";
-	}
-
-
+	// cout << "{";
+	// for (string city : *keys) {
+	// 	node = maps[0].get(city.c_str());
+	// 	cout << city << "=" << node->min/10.0f << "," << (node->total/10.0f)/node->count << "," << node->max/10.0f << ", ";
+	// }
 
 	return 0;
 }

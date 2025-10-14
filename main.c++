@@ -19,11 +19,11 @@
 
 using namespace std;
 
-#define THREADCOUNT 16
-#define PAGESIZE 8*1024*1024
+#define THREADCOUNT 32
+#define PAGESIZE 4*1024*1024
 
 
-const int kBRCMapHashSize = 1024;	
+const int kBRCMapHashSize = 512;	
 const int kBRCMapMaxCollisions = 8;	
 
 struct BRCMapNode{
@@ -206,38 +206,56 @@ private:
 //=================================================================================================
 //=================================================================================================
 
-// void prefetch_mmap(char* data, size_t size) {
-//     long page_size = sysconf(_SC_PAGESIZE);
-// 	cout << page_size << std::endl;
-//     for (size_t i = 0; i < size; i += page_size) {
-//         volatile char c = data[i]; // The 'volatile' keyword prevents the compiler from optimizing away the read
-//     }
-// }
+void filereaderthread(int fd, char* data, unsigned long* progression, size_t size) {
+	unsigned long blockSize = (size / THREADCOUNT) + 1;
+	unsigned long blockSizeLast = size - ((THREADCOUNT-1) * blockSize);
+	unsigned long readsomething = true;
+
+	while(readsomething) {
+		readsomething = false;
+
+		for(unsigned long t = 0; t < THREADCOUNT; t++) {
+			unsigned long blockSizeCurrent = blockSize;
+			if(t == THREADCOUNT-1) {
+				blockSizeCurrent = blockSizeLast;
+			}
+
+			unsigned long offset = (t*blockSize) + progression[t];
+			unsigned long toread = blockSizeCurrent - progression[t];
+			if(toread > PAGESIZE) {
+				toread = PAGESIZE;
+			}
+
+			if(toread > 0) {
+				progression[t] += pread(fd, data+offset, toread, offset);
+				readsomething = true;
+			}
+
+			// cout << t << " - " << progression[t] << " / "<< blockSizeCurrent << std::endl; 
+		}
+	}
+
+	// cout << "Whole file read done" << std::endl;
+}
 
 //=================================================================================================
 //=================================================================================================
 
 
-void threadWorker(int id, int fd, size_t filesize, BRCMap* map) {
+void threadWorker(int id, char* data, unsigned long* progression, size_t size, BRCMap* map) {
 	BRCMapNode* node;
 
-	// We divide the file size by thread count
-	unsigned long long sizeByThread = filesize / THREADCOUNT;
-	unsigned long long threadStartIdx = id*sizeByThread;
-
-	//Last thread could be larger, to get the fractions
+	unsigned long blockSize = (size / THREADCOUNT) + 1;
+	unsigned long blockSizeLast = size - ((THREADCOUNT-1) * blockSize);
+	unsigned long blockSizeCurrent = blockSize;
 	if(id == THREADCOUNT-1) {
-		sizeByThread = filesize - ((filesize / THREADCOUNT) * (THREADCOUNT-1));
+		blockSizeCurrent = blockSizeLast;
 	}
-	unsigned long long threadEndIdx = threadStartIdx + sizeByThread - 1;
-	unsigned long long fileIdx = threadStartIdx;
-
-	bool working = true;
-
 
 	// working variables
 	char c;
 	bool started = id==0 ? true : false;
+	bool working = true;
 
 	bool inCity = true;
 	char city[256];
@@ -248,114 +266,98 @@ void threadWorker(int id, int fd, size_t filesize, BRCMap* map) {
 	bool isNegatif = false;
 	long long temperature = 0;
 
-	char* data;
-	size_t dataRead = 0;
-	int dataReadChunk = -1;
-	unsigned long idx = 0;
-	posix_memalign((void**)&data, 4096, PAGESIZE);
+	unsigned long startIdx = id*blockSize;
+	unsigned long idx = startIdx;
 
+	unsigned long yc = 0;
 
 	while(working) {
 		// Do we need more data? 
-		// if(idx>=dataRead || dataRead==0) {
-			dataReadChunk++;
-			fileIdx = threadStartIdx + (dataReadChunk*PAGESIZE);
-
-			dataRead = pread(fd, data, PAGESIZE, fileIdx);
-			idx = 0;
-		// }
+		if(	progression[id]==0 || 
+			(progression[id]<blockSizeCurrent && idx==startIdx+progression[id]) )
+		{ // We have reached the last byte read, we need to wait for more.
+			yc++;
+			// std::this_thread::yield();
+			std::this_thread::sleep_for(std::chrono::microseconds(250));
+			continue;
+		}
 
 		// On a new thread, start a the next new line
 		if(!started) {
-			while(true) {
-				c = data[idx++];
-
-				if(c == '\n') {
-					started = true;
-					break;
-				}
+			c = data[idx++];
+			if(c == '\n') {
+				started = true;
 			}
+			continue;
 		}
 
-		while(true) {
-			if(idx >= dataRead) {
-				// we need to read more from the file.
-				break;
-			}
+		c = data[idx++];
 
-			c = data[idx++];
-			fileIdx++;
-
-			if(inCity) {
-				if(c == ';') {
-					city[cityIdx] = 0;
-					inCity = false;
-				} else {
-					city[cityIdx++] = c;
-
-					prehash ^= (unsigned char)c;
-					prehash *= 16777619u;
-
-					sechash ^= (unsigned char)c;
-					sechash *= 1099511628211ul;
-				}
+		if(inCity) {
+			if(c == ';') {
+				city[cityIdx] = 0;
+				inCity = false;
 			} else {
-				if(c == '-') {
-					isNegatif = true;
-				} else if (c == '.') {
-					// do nothing
-				} else if (c>='0' && c<='9') {
-					temperature *= 10;
-					temperature += c - '0';
+				city[cityIdx++] = c;
+
+				prehash ^= (unsigned char)c;
+				prehash *= 16777619u;
+
+				sechash ^= (unsigned char)c;
+				sechash *= 1099511628211ul;
+			}
+		} else {
+			if(c == '-') {
+				isNegatif = true;
+			} else if (c == '.') {
+				// do nothing
+			} else if (c>='0' && c<='9') {
+				temperature *= 10;
+				temperature += c - '0';
+			} 
+			
+			// finish the city/values if ready
+			// new line or last char in the file
+			if(	c == '\n' || 
+				(id==(THREADCOUNT-1) && (idx==size-1))
+			  ) {
+
+				if(isNegatif) {
+					temperature *= -1;
 				} 
 
-				// if(fileIdx==1379515082) {
-				// 	cout << "break";
-				// }
+				// add city and number into dict
+				prehash %= kBRCMapHashSize;
+				node = map->get_or_create(city, &prehash, &sechash);
+
+				node->count++;
+				node->total += temperature;
 				
-				// finish the city/values if ready
-				// new line or last char in the file
-				if(c == '\n' || (fileIdx==filesize-1)) {
-
-					if(isNegatif) {
-						temperature *= -1;
-					} 
-
-					// add city and number into dict
-					prehash %= kBRCMapHashSize;
-					node = map->get_or_create(city, &prehash, &sechash);
-
-					node->count++;
-					node->total += temperature;
-					
-					if(temperature < node->min) {
-						node->min = temperature;
-					}
-
-					if(temperature > node->max) {
-						node->max = temperature;
-					}
-
-					//cout << city << "  " << temperature << "    fileidx: " << fileIdx << std::endl;
-
-					if(fileIdx >= threadEndIdx) {
-						// this thread is done
-						working = false;
-						break;
-					}
-
-					temperature = 0;
-					isNegatif = false;
-					cityIdx = 0;
-					inCity = true;
-					prehash = 2166136261u;
-					sechash = 14695981039346656037ul;
+				if(temperature < node->min) {
+					node->min = temperature;
 				}
+
+				if(temperature > node->max) {
+					node->max = temperature;
+				}
+
+				if( (idx > id*blockSize+blockSizeCurrent) || 
+				(id==(THREADCOUNT-1) && (idx==size-1)) ) {
+					// this thread is done
+					cout << id << "   thread done. yeld count: " << yc << std::endl;
+					working = false;
+					break;
+				}
+
+				temperature = 0;
+				isNegatif = false;
+				cityIdx = 0;
+				inCity = true;
+				prehash = 2166136261u;
+				sechash = 14695981039346656037ul;
 			}
 		}
 	}
-
-	free(data);
 }
 
 
@@ -371,55 +373,42 @@ int main(int /*argc*/, char** /*argv[]*/) {
 	//const string filepath = "/tmp/rdisk/measurements.txt";
 
 	int fd = open(filepath.c_str(), O_RDONLY);
-
 	struct stat st;
 	fstat(fd, &st);
 	size_t size = st.st_size;
 
+
 	posix_fadvise(fd, 0, size, POSIX_FADV_WILLNEED);
 
-	// char* data = (char*)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-	// if(data == MAP_FAILED){
-	// 	cout << "Mapping failed" << std::endl;
-	// }
-	// madvise(data, size, MADV_WILLNEED);
+	// data buffer
+	char* data;
+	posix_memalign((void**)&data, 4096, size);
 
-	// // Start prereader thread
-	// thread prefetch_thread(prefetch_mmap, data, size);
-
-	// // Get the native handle (pthread_t on POSIX systems)
-	// pthread_t native_handle = prefetch_thread.native_handle();
-
-	// // Example: Set to SCHED_RR policy with priority 10
-	// struct sched_param param;
-	// param.sched_priority = 10;
-	// if (pthread_setschedparam(native_handle, SCHED_RR, &param) != 0) {
-	// 	std::cerr << "Failed to set thread priority." << std::endl;
-	// }	
-
+	unsigned long progression[THREADCOUNT] = {0};
+	thread reader(filereaderthread, fd, data, &progression[0], size);
 
 	// Start worker threads
 	BRCMap maps[THREADCOUNT];
 	vector<thread> threads;
 	for(int i = 0; i < THREADCOUNT; i++) {
-		threads.emplace_back(threadWorker, i, fd, size, &maps[i]);
+		threads.emplace_back(threadWorker, i, data, progression, size, &maps[i]);
 	}
 
 	for(thread& t : threads) {
 		t.join();
 	}
 
-	// prefetch_thread.join();
-
-	// munmap(data, size);
+	reader.join();
 	close(fd);
 
-
-	for(int i = 1; i < THREADCOUNT; i++) {
-		maps[0].merge(maps[i]);
-	}
-
-
+	// // check hash of the file:
+	// unsigned long long hash = 14695981039346656037ul;
+	// for(unsigned long i = 0; i < size; i++) {
+	// 	hash ^= (unsigned char)data[i];
+	// 	hash *= 1099511628211ul;
+	// }
+	// cout << "Final hash of the input file: " << hash << std::endl;
+	// cout << "                It should be: 11242448686111736077" << std::endl;
 
 
 	auto totaltime = chrono::high_resolution_clock::now() - start;

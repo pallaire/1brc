@@ -1,25 +1,18 @@
 #include <algorithm>
 #include <chrono>
-#include <format>
-#include <fstream>
-#include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
-#include <cstring>
-#include <array>
-#include <iomanip>
 
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <unistd.h>
 
 using namespace std;
 
-#define THREADCOUNT 32
+#define THREADCOUNT 16
 #define PAGESIZE 4*1024*1024
 
 
@@ -27,7 +20,7 @@ const int kBRCMapHashSize = 512;
 const int kBRCMapMaxCollisions = 8;	
 
 struct BRCMapNode{
-	char* city;
+	const char* city;
 	long min;
 	long max;
 	long count;
@@ -49,8 +42,9 @@ public:
 	}
 
 	BRCMapNode* get(const char* city) {
-		unsigned int h = hash(city);
-		unsigned long sh = sechash(city);
+		unsigned long sh;
+		unsigned long h = hash(city, &sh);
+
 		if(mMapKeyCount[h] > 0) {
 			for(int i = 0; i < mMapKeyCount[h]; i++) {
 				if(mMap[h][i].secondaryHash == sh) {
@@ -61,21 +55,7 @@ public:
 		return NULL;
 	}
 
-	BRCMapNode* get_or_create(const char* city, unsigned int* pprehash, unsigned long* psechash) {
-		unsigned int h;
-		if(pprehash != NULL){
-			h = *pprehash;
-		} else {
-			h = hash(city);
-		}
-
-		unsigned long sh;
-		if(psechash != NULL){
-			sh = *psechash;
-		} else {
-			sh = sechash(city);
-		}
-		
+	BRCMapNode* get_or_create(const char* city, unsigned long h, unsigned long sh) {
 		if(mMapKeyCount[h] > 0) {
 			for(int i = 0; i < mMapKeyCount[h]; i++) {
 				if(mMap[h][i].secondaryHash == sh) {
@@ -90,7 +70,7 @@ public:
 			return NULL; 
 		}
 
-		mMap[h][mMapKeyCount[h]-1].city = strdup(city);
+		mMap[h][mMapKeyCount[h]-1].city = city;
 		mMap[h][mMapKeyCount[h]-1].min = 1000000;
 		mMap[h][mMapKeyCount[h]-1].max = -1000000;
 		mMap[h][mMapKeyCount[h]-1].total = 0;
@@ -112,12 +92,30 @@ public:
 		return collisions;
 	}
 
+	string stringFromSemicolonTerminated(const char* city) {
+		char work[255];
+		char c;
+		int idx = 0;
+
+		while(true) {
+			c = city[idx];
+			if(c == ';') {
+				work[idx] = 0;
+				break;
+			} else {
+				work[idx] = c;
+			}
+			idx++;
+		}
+		return work;
+	}
+
 	vector<string>* getkeys() {
 		vector<string>* res = new vector<string>();
 
 		for(int i = 0; i < kBRCMapHashSize; i++){
 			for(int k = 0; k < mMapKeyCount[i]; k++) {
-				res->push_back(mMap[i][k].city);
+				res->push_back(stringFromSemicolonTerminated(mMap[i][k].city));
 			}
 		}
 
@@ -155,7 +153,7 @@ public:
 				if(!found) {
 					int h = mMapKeyCount[i];
 					mMapKeyCount[i]++;
-					mMap[i][h].city = strdup(bmap.mMap[i][h].city);
+					mMap[i][h].city = bmap.mMap[i][h].city;
 					mMap[i][h].count = bmap.mMap[i][k].count;
 					mMap[i][h].total = bmap.mMap[i][k].total;
 					mMap[i][h].min = bmap.mMap[i][k].min;
@@ -177,23 +175,18 @@ public:
 
 
 protected:
-	// hash fuction is hash_fnv1a
-	unsigned int hash(const char*str) {	
-		unsigned int h = 2166136261u;
-		while(*str) {
-			h ^= (unsigned char)(*str++);
-			h *= 16777619u;
-		}
-		return h % kBRCMapHashSize;
-	}
-
-	unsigned long sechash(const char*str) {	
+	unsigned long hash(const char*str, unsigned long* fullHash) {	
 		unsigned long h = 14695981039346656037ul;
 		while(*str) {
 			h ^= (unsigned char)(*str++);
 			h *= 1099511628211ul;
 		}
-		return h;
+
+		if(fullHash != NULL) {
+			*fullHash = h;
+		}
+
+		return h % kBRCMapHashSize;
 	}
 
 private:
@@ -206,43 +199,8 @@ private:
 //=================================================================================================
 //=================================================================================================
 
-void filereaderthread(int fd, char* data, unsigned long* progression, size_t size) {
-	unsigned long blockSize = (size / THREADCOUNT) + 1;
-	unsigned long blockSizeLast = size - ((THREADCOUNT-1) * blockSize);
-	unsigned long readsomething = true;
 
-	while(readsomething) {
-		readsomething = false;
-
-		for(unsigned long t = 0; t < THREADCOUNT; t++) {
-			unsigned long blockSizeCurrent = blockSize;
-			if(t == THREADCOUNT-1) {
-				blockSizeCurrent = blockSizeLast;
-			}
-
-			unsigned long offset = (t*blockSize) + progression[t];
-			unsigned long toread = blockSizeCurrent - progression[t];
-			if(toread > PAGESIZE) {
-				toread = PAGESIZE;
-			}
-
-			if(toread > 0) {
-				progression[t] += pread(fd, data+offset, toread, offset);
-				readsomething = true;
-			}
-
-			// cout << t << " - " << progression[t] << " / "<< blockSizeCurrent << std::endl; 
-		}
-	}
-
-	// cout << "Whole file read done" << std::endl;
-}
-
-//=================================================================================================
-//=================================================================================================
-
-
-void threadWorker(int id, char* data, unsigned long* progression, size_t size, BRCMap* map) {
+void threadWorker(int id, char* data, size_t size, BRCMap* map) {
 	BRCMapNode* node;
 
 	unsigned long blockSize = (size / THREADCOUNT) + 1;
@@ -258,10 +216,8 @@ void threadWorker(int id, char* data, unsigned long* progression, size_t size, B
 	bool working = true;
 
 	bool inCity = true;
-	char city[256];
-	int cityIdx = 0;
-	unsigned int prehash = 2166136261u;
-	unsigned long sechash = 14695981039346656037ul;
+	char* city = NULL;
+	unsigned long hash = 14695981039346656037ul;
 
 	bool isNegatif = false;
 	long long temperature = 0;
@@ -272,16 +228,6 @@ void threadWorker(int id, char* data, unsigned long* progression, size_t size, B
 	unsigned long yc = 0;
 
 	while(working) {
-		// Do we need more data? 
-		if(	progression[id]==0 || 
-			(progression[id]<blockSizeCurrent && idx==startIdx+progression[id]) )
-		{ // We have reached the last byte read, we need to wait for more.
-			yc++;
-			// std::this_thread::yield();
-			std::this_thread::sleep_for(std::chrono::microseconds(250));
-			continue;
-		}
-
 		// On a new thread, start a the next new line
 		if(!started) {
 			c = data[idx++];
@@ -295,16 +241,13 @@ void threadWorker(int id, char* data, unsigned long* progression, size_t size, B
 
 		if(inCity) {
 			if(c == ';') {
-				city[cityIdx] = 0;
 				inCity = false;
 			} else {
-				city[cityIdx++] = c;
-
-				prehash ^= (unsigned char)c;
-				prehash *= 16777619u;
-
-				sechash ^= (unsigned char)c;
-				sechash *= 1099511628211ul;
+				if(city == NULL) {
+					city = data + idx - 1;
+				}
+				hash ^= (unsigned char)c;
+				hash *= 1099511628211ul;
 			}
 		} else {
 			if(c == '-') {
@@ -327,8 +270,7 @@ void threadWorker(int id, char* data, unsigned long* progression, size_t size, B
 				} 
 
 				// add city and number into dict
-				prehash %= kBRCMapHashSize;
-				node = map->get_or_create(city, &prehash, &sechash);
+				node = map->get_or_create(city, hash%kBRCMapHashSize, hash);
 
 				node->count++;
 				node->total += temperature;
@@ -344,17 +286,16 @@ void threadWorker(int id, char* data, unsigned long* progression, size_t size, B
 				if( (idx > id*blockSize+blockSizeCurrent) || 
 				(id==(THREADCOUNT-1) && (idx==size-1)) ) {
 					// this thread is done
-					cout << id << "   thread done. yeld count: " << yc << std::endl;
+					// cout << id << "   thread done. yeld count: " << yc << std::endl;
 					working = false;
 					break;
 				}
 
+				city = NULL;
 				temperature = 0;
 				isNegatif = false;
-				cityIdx = 0;
 				inCity = true;
-				prehash = 2166136261u;
-				sechash = 14695981039346656037ul;
+				hash = 14695981039346656037ul;
 			}
 		}
 	}
@@ -369,37 +310,32 @@ int main(int /*argc*/, char** /*argv[]*/) {
 	auto start = chrono::high_resolution_clock::now();
 
 	const string filepath = "/mnt/ramdrive/1brc.txt";
-	// const string filepath = "/Users/pallaire/devs/3rdparty/1brc/measurements.txt";
-	//const string filepath = "/tmp/rdisk/measurements.txt";
 
 	int fd = open(filepath.c_str(), O_RDONLY);
 	struct stat st;
 	fstat(fd, &st);
 	size_t size = st.st_size;
 
-
 	posix_fadvise(fd, 0, size, POSIX_FADV_WILLNEED);
 
-	// data buffer
-	char* data;
-	posix_memalign((void**)&data, 4096, size);
+	char* data = (char*)mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+	madvise(data, size, MADV_WILLNEED | MADV_POPULATE_READ | MADV_DONTDUMP);
 
-	unsigned long progression[THREADCOUNT] = {0};
-	thread reader(filereaderthread, fd, data, &progression[0], size);
 
 	// Start worker threads
 	BRCMap maps[THREADCOUNT];
 	vector<thread> threads;
 	for(int i = 0; i < THREADCOUNT; i++) {
-		threads.emplace_back(threadWorker, i, data, progression, size, &maps[i]);
+		threads.emplace_back(threadWorker, i, data, size, &maps[i]);
 	}
 
 	for(thread& t : threads) {
 		t.join();
 	}
 
-	reader.join();
-	close(fd);
+	auto tparse = chrono::high_resolution_clock::now();
+
+
 
 	// // check hash of the file:
 	// unsigned long long hash = 14695981039346656037ul;
@@ -411,24 +347,50 @@ int main(int /*argc*/, char** /*argv[]*/) {
 	// cout << "                It should be: 11242448686111736077" << std::endl;
 
 
-	auto totaltime = chrono::high_resolution_clock::now() - start;
+	for(int t = 1; t < THREADCOUNT; t++) {
+		maps[0].merge(maps[t]);
+	}
+
+	vector<string>* keys = maps[0].getkeys();
+	std::sort(keys->begin(), keys->end());
+
+	auto tmerge = chrono::high_resolution_clock::now();
+	
+
+    // Set the precision to 1 for a single decimal place
+	cout << std::fixed;
+    cout << std::setprecision(1);
+
+	BRCMapNode* node;
+	cout << "{";
+	for (string city : *keys) {
+		node = maps[0].get(city.c_str());
+		cout << city << "=" << node->min/10.0f << "," << (node->total/10.0f)/node->count << "," << node->max/10.0f << ", ";
+	}
+
+	auto endtime = chrono::high_resolution_clock::now();
+	auto totaltime = endtime - start;
+	auto parsetime = tparse - start;
+	auto mergeandsorttime = tmerge - tparse;
+	auto printtime = endtime - tmerge;
+
+    cout << std::setprecision(6);
+
 	long long microseconds = chrono::duration_cast<chrono::microseconds>(totaltime).count();
-	cout << "Total run time: " << microseconds << "us" << "   --->   " << (microseconds / 1000000.0f) << "s" << std::endl;
+	cout << "\n\n\nTotal run time: " << microseconds << "us" << "   --->   " << (microseconds / 1000000.0f) << "s" << std::endl;
+	
+	microseconds = chrono::duration_cast<chrono::microseconds>(parsetime).count();
+	cout << "     Parse time: " << microseconds << "us" << "   --->   " << (microseconds / 1000000.0f) << "s" << std::endl;
+	
+	microseconds = chrono::duration_cast<chrono::microseconds>(mergeandsorttime).count();
+	cout << "     Merge and sort time: " << microseconds << "us" << "   --->   " << (microseconds / 1000000.0f) << "s" << std::endl;
+
+	microseconds = chrono::duration_cast<chrono::microseconds>(printtime).count();
+	cout << "     Print out time: " << microseconds << "us" << "   --->   " << (microseconds / 1000000.0f) << "s" << std::endl;
+	
 	cout << "File size: " << size << std::endl;
 
-
-	// vector<string>* keys = maps[0].getkeys();
-	// BRCMapNode* node;
-
-    // // Set the precision to 1 for a single decimal place
-	// cout << std::fixed;
-    // cout << std::setprecision(1);
-
-	// cout << "{";
-	// for (string city : *keys) {
-	// 	node = maps[0].get(city.c_str());
-	// 	cout << city << "=" << node->min/10.0f << "," << (node->total/10.0f)/node->count << "," << node->max/10.0f << ", ";
-	// }
+	close(fd);
 
 	return 0;
 }
